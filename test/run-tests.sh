@@ -2899,15 +2899,162 @@ test_add_creates_file_then_entry() {
   [ -f "$SANDBOX/etc/openvpn/client/Example_29.conf" ] || fail "file is missing"
   assert_eq "$(jq -r '.[0].id' "$OMARCHY_VPN_CONNECTIONS")" "Example_29"
   assert_eq "$(jq -r '.[0].label' "$OMARCHY_VPN_CONNECTIONS")" "Example 29"
-  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "openvpn-client@Example_29"
+  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "openvpn-client@Example_29.service"
+  assert_eq "$(jq -r '.[0].unitFormat' "$OMARCHY_VPN_CONNECTIONS")" full
   assert_eq "$(jq -r '.[0].group' "$OMARCHY_VPN_CONNECTIONS")" "provider"
 }
 
 test_add_derives_wireguard_unit() {
   write_connections <<<'[]'
   "$BIN/omarchy-vpn-add" "$(wg_file)" "Home Net" || fail "add failed"
-  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "wg-quick@Home_Net"
+  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "wg-quick@Home_Net.service"
   [ -f "$SANDBOX/etc/wireguard/Home_Net.conf" ] || fail "file is missing"
+}
+
+test_panel_add_preview_displays_the_full_unit_reference() {
+  local preview
+  preview="$(sed -n '/readonly property string addUnit:/,+2p' "$PLUGIN_DIR/Panel.qml")"
+  assert_contains "$preview" '"wg-quick@" + root.addName + ".service"'
+  assert_contains "$preview" '"openvpn-client@" + root.addName + ".service"'
+}
+
+test_add_toggle_forget_preserves_service_instance_identity() {
+  local kind prefix dir src unit log neighbor
+  for kind in wireguard openvpn; do
+    case "$kind" in
+      wireguard) prefix=wg-quick; dir="$SANDBOX/etc/wireguard"; src="$(wg_file)" ;;
+      openvpn) prefix=openvpn-client; dir="$SANDBOX/etc/openvpn/client"; src="$(ovpn_file)" ;;
+    esac
+    write_connections <<<'[]'
+    "$BIN/omarchy-vpn-add" "$src" a || fail "neighbor add failed"
+    "$BIN/omarchy-vpn-add" "$src" a.service || fail "suffixed instance add failed"
+    unit="$(jq -r '.[] | select(.id == "a.service") | .unit' "$OMARCHY_VPN_CONNECTIONS")"
+    assert_eq "$unit" "$prefix@a.service.service"
+    assert_eq "$(jq -r '.[] | select(.id == "a.service") | .unitFormat' "$OMARCHY_VPN_CONNECTIONS")" full
+    [ -f "$dir/a.service.conf" ] || fail "instance config missing"
+    neighbor="$(file_fingerprint "$dir/a.conf")"
+    printf 'active\n' >"$SANDBOX/state/$prefix@a"
+    rm -f "$SANDBOX/systemctl.log"
+    "$BIN/omarchy-vpn-toggle" a.service || fail "suffixed instance start failed"
+    assert_eq "$(cat "$SANDBOX/state/$prefix@a.service")" active
+    assert_eq "$(cat "$SANDBOX/state/$prefix@a")" active
+    "$BIN/omarchy-vpn-toggle" a.service || fail "suffixed instance stop failed"
+    assert_eq "$(cat "$SANDBOX/state/$prefix@a.service")" inactive
+    log="$(cat "$SANDBOX/systemctl.log")"
+    assert_contains "$log" "start -- $prefix@a.service.service"
+    assert_contains "$log" "stop -- $prefix@a.service.service"
+    case "$log" in
+      *"start -- $prefix@a.service"$'\n'*|*"stop -- $prefix@a.service"$'\n'*) fail "wrong neighbor was controlled" ;;
+    esac
+    "$BIN/omarchy-vpn-forget" a.service "$unit" --also-file || fail "suffixed instance forget failed"
+    [ ! -e "$dir/a.service.conf" ] || fail "confirmed instance config not deleted"
+    assert_eq "$(file_fingerprint "$dir/a.conf")" "$neighbor"
+    assert_eq "$(cat "$SANDBOX/state/$prefix@a")" active
+    assert_eq "$(jq -r '.[0].id' "$OMARCHY_VPN_CONNECTIONS")" a
+    assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
+  done
+}
+
+test_add_preserves_repeated_service_endings() {
+  local src unit
+  src="$(ovpn_file)"
+  write_connections <<<'[]'
+  "$BIN/omarchy-vpn-add" "$src" a.service.service || fail "repeated ending add failed"
+  unit="$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")"
+  assert_eq "$unit" openvpn-client@a.service.service.service
+  "$BIN/omarchy-vpn-toggle" a.service.service || fail "start failed"
+  assert_eq "$(cat "$SANDBOX/state/openvpn-client@a.service.service")" active
+  "$BIN/omarchy-vpn-toggle" a.service.service || fail "stop failed"
+  "$BIN/omarchy-vpn-forget" a.service.service "$unit" --also-file || fail "forget failed"
+  [ ! -e "$SANDBOX/etc/openvpn/client/a.service.service.conf" ] || fail "wrong file deleted"
+}
+
+test_add_group_switch_preserves_suffixed_target_and_peer_identity() {
+  local src log
+  src="$(wg_file)"
+  write_connections <<<'[]'
+  "$BIN/omarchy-vpn-add" "$src" a work || fail "add failed"
+  "$BIN/omarchy-vpn-add" "$src" a.service work || fail "add failed"
+  "$BIN/omarchy-vpn-add" "$src" b.service work || fail "add failed"
+  printf 'active\n' >"$SANDBOX/state/wg-quick@a"
+  printf 'active\n' >"$SANDBOX/state/wg-quick@b.service"
+  "$BIN/omarchy-vpn-toggle" a.service || fail "group switch failed"
+  log="$(cat "$SANDBOX/systemctl.log")"
+  assert_contains "$log" "stop -- wg-quick@a.service"
+  assert_contains "$log" "stop -- wg-quick@b.service.service"
+  assert_contains "$log" "start -- wg-quick@a.service.service"
+  assert_eq "$(cat "$SANDBOX/state/wg-quick@a")" inactive
+  assert_eq "$(cat "$SANDBOX/state/wg-quick@b.service")" inactive
+  assert_eq "$(cat "$SANDBOX/state/wg-quick@a.service")" active
+}
+
+test_legacy_service_references_fail_closed_without_guessing_or_migration() {
+  local kind prefix dir fmt state rc before out also
+  for kind in wireguard openvpn; do
+    case "$kind" in
+      wireguard) prefix=wg-quick; dir="$SANDBOX/etc/wireguard" ;;
+      openvpn) prefix=openvpn-client; dir="$SANDBOX/etc/openvpn/client" ;;
+    esac
+    # IDs and labels are metadata, not evidence of the intended instance.
+    for fmt in '{}' '{"unitFormat":true}' '{"unitFormat":"other"}'; do
+      jq -nc --arg prefix "$prefix" --argjson fmt "$fmt" \
+        '[{id:"unrelated-id",label:"misleading label",unit:($prefix + "@a.service")} + $fmt]' |
+        write_connections
+      before="$(file_fingerprint "$OMARCHY_VPN_CONNECTIONS")"
+      printf 'neighbor\n' >"$dir/a.conf"
+      printf 'ambiguous instance\n' >"$dir/a.service.conf"
+      for state in active inactive; do
+        printf '%s\n' "$state" >"$SANDBOX/state/$prefix@a"
+        printf '%s\n' "$state" >"$SANDBOX/state/$prefix@a.service"
+        rc=0; out="$("$BIN/omarchy-vpn-toggle" unrelated-id 2>&1)" || rc=$?
+        assert_eq "$rc" 5
+        assert_contains "$out" "ambiguous legacy .service"
+        for also in "" --also-file; do
+          rc=0; "$BIN/omarchy-vpn-forget" unrelated-id "$prefix@a.service" ${also:+"$also"} >/dev/null 2>&1 || rc=$?
+          assert_eq "$rc" 15
+        done
+        rc=0; out="$("$BIN/omarchy-vpn-list" --json 2>/dev/null)" || rc=$?
+        assert_eq "$rc" 5
+        assert_contains "$(printf '%s' "$out" | jq -r .error)" "Ambiguous legacy .service"
+        [ ! -e "$SANDBOX/systemctl.log" ] || fail "ambiguous unit was queried or controlled"
+        [ ! -e "$SANDBOX/pkexec.log" ] || fail "ambiguous unit reached authentication"
+        assert_eq "$(file_fingerprint "$OMARCHY_VPN_CONNECTIONS")" "$before"
+        assert_eq "$(cat "$dir/a.conf")" neighbor
+        assert_eq "$(cat "$dir/a.service.conf")" "ambiguous instance"
+      done
+    done
+  done
+}
+
+test_legacy_ambiguous_group_peer_blocks_switch_before_authentication() {
+  local rc=0
+  write_connections <<<'[{"id":"a","unit":"wg-quick@a","group":"work"},{"id":"b","unit":"wg-quick@b.service","group":"work"}]'
+  "$BIN/omarchy-vpn-toggle" a >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 5
+  [ ! -e "$SANDBOX/systemctl.log" ] || fail "ambiguous peer was queried"
+  [ ! -e "$SANDBOX/pkexec.log" ] || fail "ambiguous peer reached authentication"
+}
+
+test_config_add_records_explicit_full_unit_interpretation() {
+  write_connections <<<'[]'
+  "$BIN/omarchy-vpn-config" add custom Label wg-quick@a.service.service || fail "config add failed"
+  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" wg-quick@a.service.service
+  assert_eq "$(jq -r '.[0].unitFormat' "$OMARCHY_VPN_CONNECTIONS")" full
+  "$BIN/omarchy-vpn-toggle" custom || fail "explicit full reference was refused"
+  assert_eq "$(cat "$SANDBOX/state/wg-quick@a.service")" active
+}
+
+test_legacy_service_reference_can_be_explicitly_corrected_without_file_deletion() {
+  write_connections <<<'[{"id":"metadata","unit":"wg-quick@a.service"}]'
+  printf 'ambiguous instance\n' >"$SANDBOX/etc/wireguard/a.service.conf"
+  # Simulate the documented user-confirmed correction, not an auto-migration.
+  write_connections <<<'[{"id":"metadata","unit":"wg-quick@a.service.service","unitFormat":"full"}]'
+  local out
+  out="$("$BIN/omarchy-vpn-list" --json)" || fail "corrected entry refused"
+  assert_eq "$(printf '%s' "$out" | jq -r '.[0].unit')" wg-quick@a.service.service
+  "$BIN/omarchy-vpn-forget" metadata wg-quick@a.service.service || fail "corrected list-only forget refused"
+  assert_eq "$(cat "$SANDBOX/etc/wireguard/a.service.conf")" "ambiguous instance"
+  [ ! -e "$SANDBOX/pkexec.log" ] || fail "correction requested authentication"
 }
 
 # omarchy-vpn-add reads the selected file EXACTLY ONCE and hands the same
@@ -3350,7 +3497,7 @@ test_add_accepts_label_with_ordinary_leading_dash() {
   write_connections <<<'[]'
   "$BIN/omarchy-vpn-add" "$(ovpn_file)" "-Office" || fail "add failed"
   assert_eq "$(jq -r '.[0].id' "$OMARCHY_VPN_CONNECTIONS")" "Office"
-  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "openvpn-client@Office"
+  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "openvpn-client@Office.service"
   [ -f "$SANDBOX/etc/openvpn/client/Office.conf" ] || fail "file is missing"
 }
 
@@ -3409,7 +3556,7 @@ test_forget_service_suffix_targets_exact_confirmed_connection() {
     esac
     for name in home home.service; do
       if [ "$name" = home ]; then decoy=home.service; else decoy=home; fi
-      write_connections <<<"[{\"id\":\"confirmed\",\"unit\":\"$prefix@$name.service\"}]"
+      write_connections <<<"[{\"id\":\"confirmed\",\"unit\":\"$prefix@$name.service\",\"unitFormat\":\"full\"}]"
       printf 'confirmed config\n' >"$dir/$name.conf"
       printf 'unrelated config\n' >"$dir/$decoy.conf"
       printf 'inactive\n' >"$SANDBOX/state/$prefix@$name"
@@ -3427,7 +3574,7 @@ test_forget_service_suffix_targets_exact_confirmed_connection() {
 
 test_forget_refuses_stale_confirmed_unit() {
   local rc=0
-  write_connections <<<'[{"id":"home","unit":"wg-quick@different.service"}]'
+  write_connections <<<'[{"id":"home","unit":"wg-quick@different.service","unitFormat":"full"}]'
   "$BIN/omarchy-vpn-forget" home wg-quick@home.service --also-file >/dev/null 2>&1 || rc=$?
   assert_eq "$rc" 16
   assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
@@ -3436,7 +3583,7 @@ test_forget_refuses_stale_confirmed_unit() {
 }
 
 test_forget_list_only_service_suffix_keeps_file() {
-  write_connections <<<'[{"id":"home","unit":"wg-quick@home.service"}]'
+  write_connections <<<'[{"id":"home","unit":"wg-quick@home.service","unitFormat":"full"}]'
   printf 'secret\n' >"$SANDBOX/etc/wireguard/home.conf"
   "$BIN/omarchy-vpn-forget" home wg-quick@home.service || fail "list-only forget failed"
   assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 0
@@ -3604,7 +3751,7 @@ test_add_recreates_entry_from_orphaned_file() {
 
   "$BIN/omarchy-vpn-add" "$src" "Office" || fail "the second add should have succeeded"
   assert_eq "$(jq -r 'length' "$OMARCHY_VPN_CONNECTIONS")" "1"
-  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "openvpn-client@Office"
+  assert_eq "$(jq -r '.[0].unit' "$OMARCHY_VPN_CONNECTIONS")" "openvpn-client@Office.service"
   # And nothing was written in the process.
   assert_eq "$(file_fingerprint "$target")" "$before"
 }

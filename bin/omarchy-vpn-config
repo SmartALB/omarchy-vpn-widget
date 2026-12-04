@@ -4,6 +4,8 @@
 #
 # Usage: omarchy-vpn-config add <id> <label> <unit> [group]
 #        omarchy-vpn-config remove <id>
+# A supplied .service suffix is the unit-type suffix, not part of the instance.
+# Record this explicit interpretation; old unmarked suffixed rows are ambiguous.
 set -uo pipefail
 
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
@@ -57,7 +59,8 @@ if [ "$action" = "add" ]; then
   fi
   updated="$(printf '%s' "$current" | jq --arg id "$id" --arg label "$label" \
       --arg unit "$unit" --arg group "$group" \
-      '. + [ {id:$id, label:$label, unit:$unit}
+       '. + [ {id:$id, label:$label, unit:$unit}
+             + (if ($unit | endswith(".service")) then {unitFormat:"full"} else {} end)
              + (if $group == "" then {} else {group:$group} end) ]')" \
     || { echo "$ME: could not build the entry" >&2; exit 5; }
 else

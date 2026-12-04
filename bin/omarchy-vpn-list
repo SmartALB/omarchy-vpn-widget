@@ -37,7 +37,11 @@ emit_error() {
   jq -nc --arg msg "$1" '{error: $msg}'
 }
 
-if ! conns="$(read_connections)"; then
+conns="$(read_connections)"; rc=$?
+if [ "$rc" -eq 2 ]; then
+  emit_error "Ambiguous legacy .service reference: confirm the instance, full unit and unitFormat:\"full\" in $CONNECTIONS_FILE (see README)"
+  exit 5
+elif [ "$rc" -ne 0 ]; then
   emit_error "connection list not readable: $CONNECTIONS_FILE"
   exit 5
 fi

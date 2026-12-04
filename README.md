@@ -106,16 +106,47 @@ The connection list is `~/.config/omarchy/vpn-connections.json`:
 
 ```json
 [
-  {"id":"office","label":"Office","unit":"openvpn-client@office","group":"work"},
-  {"id":"lab","label":"Lab","unit":"wg-quick@lab","group":"work"}
+  {"id":"office","label":"Office","unit":"openvpn-client@office.service","unitFormat":"full","group":"work"},
+  {"id":"lab","label":"Lab","unit":"wg-quick@lab.service","unitFormat":"full","group":"work"}
 ]
 ```
 
-Units must use `openvpn-client@<name>` or `wg-quick@<name>`; an optional
-`.service` suffix is accepted. The root helper validates every unit and the
+New Add entries always store the full `openvpn-client@<name>.service` or
+`wg-quick@<name>.service` reference together with `"unitFormat":"full"`.
+The instance name itself is preserved: `home.service.conf` belongs to
+`wg-quick@home.service.service`, not `wg-quick@home.service`.
+`omarchy-vpn-config add` interprets a supplied final `.service` as the unit
+type suffix and records that interpretation. Unmarked legacy references
+without a final `.service` remain supported. The root helper validates every unit and the
 complete request before changing anything. An authorized caller can control
 matching VPN units, not only those in the displayed list. Group membership
 comes from the user's list and is not a system-wide security policy.
+
+### Ambiguous legacy `.service` entries
+
+Older Add versions omitted the unit type suffix even when the instance name
+ended in `.service`. An old `wg-quick@home.service` may therefore refer to
+either instance `home` or instance `home.service`. Neither the ID/label,
+current service state nor file existence reliably identifies the intention.
+
+List, Toggle and Forget refuse the connection list if it contains any such
+suffixed reference without `"unitFormat":"full"`, before querying units or
+requesting authentication. They do **not** rewrite the list, delete files or
+try to infer a migration. This deliberately also affects previously valid
+manually suffixed entries until their interpretation is confirmed.
+
+As the normal user, back up `~/.config/omarchy/vpn-connections.json`, confirm
+the actual intended instance from your known VPN setup, then explicitly
+correct each affected row in that file:
+
+- Instance `home`: `"unit":"wg-quick@home.service","unitFormat":"full"`.
+- Instance `home.service`: `"unit":"wg-quick@home.service.service","unitFormat":"full"`.
+
+The same rule applies to `openvpn-client@...`. Preserve the other row fields.
+Do not merely add the format marker to every old row: that would silently
+choose the shorter instance. No tunnel needs to be stopped or configuration
+file deleted to correct the user-owned metadata. If the intended instance is
+unclear, leave the entry blocked and resolve it manually first.
 
 Click **Add connection**, select a local `.ovpn`/`.conf` file, inspect the
 preview and confirm. A SHA-256 fingerprint binds that preview to the bytes

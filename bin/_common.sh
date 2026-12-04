@@ -76,12 +76,27 @@ state_file_too_big() {
 }
 
 read_connections() {
+  local conns
   if state_file_too_big; then
     return 1
   fi
   if [ -r "$CONNECTIONS_FILE" ] && \
      jq -e 'type == "array" and all(.[]; type == "object")' "$CONNECTIONS_FILE" >/dev/null 2>&1; then
-    jq -c . "$CONNECTIONS_FILE"
+    conns="$(jq -c . "$CONNECTIONS_FILE")" || return 1
+    # Older Add versions stored "<template>@<instance>" without an explicit
+    # type suffix. A trailing ".service" can therefore be either the old
+    # instance name OR a manually supplied unit suffix. Never infer identity
+    # from id/label, file existence, or the current service state.
+    # New explicitly suffixed records carry unitFormat:"full".
+    if printf '%s' "$conns" | jq -e 'any(.[];
+        if (.unit | type) == "string" then
+          (.unit | endswith(".service")) and (.unitFormat != "full")
+        else false end)' >/dev/null; then
+      echo "${0##*/}: ambiguous legacy .service reference; confirm the instance name, set its full unit and unitFormat:\"full\" in $CONNECTIONS_FILE (see README)" >&2
+      printf '[]\n'
+      return 2
+    fi
+    printf '%s\n' "$conns"
     return 0
   fi
   printf '[]\n'

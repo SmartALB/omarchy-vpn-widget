@@ -163,8 +163,8 @@ Panel {
 
   readonly property string addName: derivedName(root.addLabel, root.addKind)
   readonly property string addUnit: root.addKind === "wireguard"
-    ? "wg-quick@" + root.addName
-    : "openvpn-client@" + root.addName
+    ? "wg-quick@" + root.addName + ".service"
+    : "openvpn-client@" + root.addName + ".service"
   readonly property bool addLabelValid: labelIsValid(root.addLabel, root.addKind)
 
   // Nerd Font glyphs as escapes, not as literal characters: the code

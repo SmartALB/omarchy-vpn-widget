@@ -206,8 +206,10 @@ if [ -z "$name" ] || [ "$name" = "." ] || [ "$name" = ".." ]; then
 fi
 
 case "$kind" in
-  wireguard) unit="wg-quick@$name" ;;
-  *)         unit="openvpn-client@$name" ;;
+  # Always include the UNIT suffix, even when the INSTANCE already ends in
+  # ".service". Otherwise downstream normalization would select another VPN.
+  wireguard) unit="wg-quick@$name.service" ;;
+  *)         unit="openvpn-client@$name.service" ;;
 esac
 
 # Only the CONTENT goes across, never $path -- see the header comment.

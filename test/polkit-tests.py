@@ -173,8 +173,8 @@ class PolkitTests(unittest.TestCase):
 
     def test_instance_ending_service_is_not_stripped_twice(self):
         self.conf.write_text(json.dumps([
-            {"id": "a", "unit": "wg-quick@a.service.service", "group": "work"},
-            {"id": "b", "unit": "openvpn-client@b.service.service", "group": "work"}]))
+            {"id": "a", "unit": "wg-quick@a.service.service", "unitFormat": "full", "group": "work"},
+            {"id": "b", "unit": "openvpn-client@b.service.service", "unitFormat": "full", "group": "work"}]))
         (self.box / "states.json").write_text(json.dumps({"openvpn-client@b.service": "active"}))
         self.assertEqual(self.toggle().returncode, 0)
         self.assertEqual(self.mutations(), [["systemctl", "stop", "--", "openvpn-client@b.service.service"],
