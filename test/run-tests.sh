@@ -206,6 +206,8 @@ STUB
   sed -e "s#^OPENVPN_DIR=/etc/openvpn/client\$#OPENVPN_DIR=$SANDBOX/etc/openvpn/client#" \
       -e "s#^WIREGUARD_DIR=/etc/wireguard\$#WIREGUARD_DIR=$SANDBOX/etc/wireguard#" \
       -e "s#^LINK=/usr/bin/ln\$#LINK=$SANDBOX/stub/ln#" \
+      -e "s#^SYSTEMCTL=/usr/bin/systemctl\$#SYSTEMCTL=$SANDBOX/stub/systemctl#" \
+      -e "s#^LOCK=/run/omarchy-vpn-switch.lock\$#LOCK=$SANDBOX/switch.lock#" \
       "$PLUGIN_DIR/share/omarchy-vpn-import" >"$SANDBOX/priv/omarchy-vpn-import"
   # A positive test instead of a negative pattern (Review Important 1): a
   # negative pattern is only ever as good as the list of reformattings one
@@ -218,7 +220,10 @@ STUB
   # matter what it looks like.
   if ! grep -Fxq "OPENVPN_DIR=$SANDBOX/etc/openvpn/client" "$SANDBOX/priv/omarchy-vpn-import" ||
      ! grep -Fxq "WIREGUARD_DIR=$SANDBOX/etc/wireguard" "$SANDBOX/priv/omarchy-vpn-import" ||
-     ! grep -Fxq "LINK=$SANDBOX/stub/ln" "$SANDBOX/priv/omarchy-vpn-import"; then
+      ! grep -Fxq "LINK=$SANDBOX/stub/ln" "$SANDBOX/priv/omarchy-vpn-import" ||
+      ! grep -Fxq "SYSTEMCTL=$SANDBOX/stub/systemctl" "$SANDBOX/priv/omarchy-vpn-import" ||
+      ! grep -Fxq "LOCK=$SANDBOX/switch.lock" "$SANDBOX/priv/omarchy-vpn-import" ||
+      grep -q '^SYSTEMCTL=/usr/bin/systemctl\|^LOCK=/run/' "$SANDBOX/priv/omarchy-vpn-import"; then
     echo "setup_sandbox: substitution failed, the copy does not point into the sandbox" >&2
     exit 1
   fi
@@ -2131,6 +2136,71 @@ STUB
   [ -f "$SANDBOX/etc/openvpn/client/ParallelRace.conf" ] || fail "winner did not publish a file"
 }
 
+test_import_rejects_directory_or_symlink_created_at_publication() {
+  local mode rc target="$SANDBOX/etc/openvpn/client/DirectoryRace.conf"
+  for mode in directory symlink; do
+    mkdir -p "$SANDBOX/other"
+    cat >"$SANDBOX/stub/ln" <<STUB
+#!/usr/bin/env bash
+if [ "$mode" = directory ]; then
+  mkdir "$target"
+else
+  /usr/bin/ln -s "$SANDBOX/other" "$target"
+fi
+exec "$SANDBOX/sysbin/ln" "\$@"
+STUB
+    "$TEST_CHMOD" +x "$SANDBOX/stub/ln"
+    rc=0
+    ovpn_ok | imp add openvpn DirectoryRace >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" 72
+    [ -z "$(find "$SANDBOX/etc/openvpn/client" "$SANDBOX/other" -type f -print)" ] ||
+      fail "configuration or temporary key material leaked into a directory"
+    if [ "$mode" = directory ]; then
+      /usr/bin/rmdir "$target"
+    else
+      rm "$target"
+    fi
+  done
+}
+
+test_import_remove_refuses_noninactive_states() {
+  local state rc target="$SANDBOX/etc/wireguard/homenet.conf"
+  printf 'secret\n' >"$target"
+  for state in active activating deactivating reloading failed unknown; do
+    printf '%s\n' "$state" >"$SANDBOX/state/wg-quick@homenet"
+    rc=0; imp remove wireguard homenet >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" 74
+    assert_eq "$(cat "$target")" secret
+  done
+}
+
+test_import_remove_refuses_during_concurrent_switch() {
+  local rc=0 target="$SANDBOX/etc/wireguard/homenet.conf"
+  printf 'secret\n' >"$target"
+  exec 8>"$SANDBOX/switch.lock"
+  flock -n 8 || fail "cannot set test lock"
+  imp remove wireguard homenet >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 74
+  assert_eq "$(cat "$target")" secret
+}
+
+test_import_remove_checks_state_after_lock_acquisition() {
+  local rc=0
+  # The systemctl stub attempts to acquire the SAME lock while answering
+  # the status query; if it can, the safety check occurred outside the lock.
+  cat >"$SANDBOX/stub/systemctl" <<STUB
+#!/bin/bash
+exec 8>"$SANDBOX/switch.lock"
+if /usr/bin/flock -n 8; then echo unsafe; exit 0; fi
+echo inactive
+exit 3
+STUB
+  printf 'secret\n' >"$SANDBOX/etc/wireguard/homenet.conf"
+  imp remove wireguard homenet || rc=$?
+  assert_eq "$rc" 0
+  [ ! -e "$SANDBOX/etc/wireguard/homenet.conf" ] || fail "inactive file not removed"
+}
+
 # A configuration that differs from ovpn_ok by EXACTLY one harmless,
 # allowed line. 'verb' is on the allowlist -- so the difference lies purely
 # in the CONTENT, not in the question of whether the file passes the check.
@@ -2803,8 +2873,8 @@ test_config_handles_special_characters_in_label() {
 #
 # The order is the contract: first the file in /etc, then the entry in the
 # list. Never the other way round -- otherwise a connection would sit in the
-# bar with its configuration missing. On removal it is the reverse, because
-# there the more harmless half-state is the one where the file stays behind.
+# bar with its configuration missing. Removal also handles the file first:
+# failed authentication or an active unit must not hide the list entry.
 #
 # Since the switch to the file chooser the input arrives as a PATH, no
 # longer from the clipboard. For that the tests create a real file in the
@@ -2847,7 +2917,8 @@ test_add_derives_wireguard_unit() {
 #
 # Shown with a 'head' shim in $SANDBOX/stub. The sandbox PATH is exclusive
 # and stub comes BEFORE sysbin, so the shim reliably takes effect. It counts
-# only the call that names the selected path; inspect and import read stdin.
+# only the call whose stdin descriptor is the selected file; inspect and
+# import instead read pipes.
 # The counter must end at one, and the operation must write those same bytes.
 test_add_reads_the_file_only_once() {
   local src reads
@@ -2858,6 +2929,7 @@ test_add_reads_the_file_only_once() {
 REAL="$SANDBOX/sysbin/head"
 count=false
 for arg in "\$@"; do [ "\$arg" = "$src" ] && count=true; done
+[ "\$(readlink /proc/self/fd/0)" = "$src" ] && count=true
 [ "\$count" = true ] || exec "\$REAL" "\$@"
 n=0
 [ -r "$SANDBOX/head-reads" ] && read -r n <"$SANDBOX/head-reads"
@@ -2907,6 +2979,73 @@ test_add_rejects_fifo_without_blocking() {
   mkfifo "$fifo"
   "$BIN/omarchy-vpn-add" "$fifo" "FIFO" >/dev/null 2>&1 || rc=$?
   assert_eq "$rc" "10"
+}
+
+test_reader_bounds_fifo_substitution_before_open() {
+  local src rc=0 start=$SECONDS
+  src="$(ovpn_file "swap.ovpn")"
+  # Deterministic swap immediately before open in a sandbox-only copy.
+  sed '/^  exec 8</i\  rm -- "$1"; mkfifo -- "$1"' \
+    "$BIN/omarchy-vpn-read" >"$SANDBOX/reader"
+  timeout -k 1 9 /bin/bash "$SANDBOX/reader" "$src" >"$SANDBOX/read.out" 2>/dev/null || rc=$?
+  assert_eq "$rc" 124
+  [ $((SECONDS - start)) -lt 9 ] || fail "only the test watchdog bounded the read"
+  [ ! -s "$SANDBOX/read.out" ] || fail "blocked read emitted content"
+}
+
+test_reader_checks_open_descriptor_type() {
+  local fifo="$SANDBOX/source.fifo" rc=0 writer
+  mkfifo "$fifo"
+  printf 'not a regular file\n' >"$fifo" & writer=$!
+  /bin/bash "$BIN/omarchy-vpn-read" "$fifo" >"$SANDBOX/read.out" 2>/dev/null || rc=$?
+  wait "$writer" || true
+  assert_eq "$rc" 10
+  [ ! -s "$SANDBOX/read.out" ] || fail "nonregular descriptor was read"
+}
+
+test_reader_does_not_reopen_source_after_validation() {
+  local src expected
+  src="$(ovpn_file "identity.ovpn")"
+  expected="$(cat "$src")"
+  cat >"$SANDBOX/stub/head" <<STUB
+#!/bin/bash
+rm -- "$src"
+printf 'replacement data\n' >"$src"
+exec "$SANDBOX/sysbin/head" "\$@"
+STUB
+  "$TEST_CHMOD" +x "$SANDBOX/stub/head"
+  assert_eq "$(/bin/bash "$BIN/omarchy-vpn-read" "$src")" "$expected"
+  assert_eq "$(cat "$src")" "replacement data"
+}
+
+test_add_rejects_partial_read_failure_before_authentication() {
+  local src rc=0
+  src="$(ovpn_file)"
+  cat >"$SANDBOX/stub/head" <<STUB
+#!/bin/bash
+"$SANDBOX/sysbin/head" "\$@"
+exit 1
+STUB
+  "$TEST_CHMOD" +x "$SANDBOX/stub/head"
+  "$BIN/omarchy-vpn-add" "$src" Partial >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 10
+  [ ! -e "$SANDBOX/pkexec.log" ] || fail "partial failed read reached authentication"
+}
+
+test_panel_preview_has_short_deadline_and_invalidates_timeout() {
+  local inspect timer reset
+  inspect="$(sed -n '/function inspectFile/,/^  }/p' "$PLUGIN_DIR/Panel.qml")"
+  timer="$(sed -n '/id: inspectDeadline/,/^  }/p' "$PLUGIN_DIR/Panel.qml")"
+  reset="$(sed -n '/function resetAddSection/,/^  }/p' "$PLUGIN_DIR/Panel.qml")"
+  assert_contains "$inspect" '/omarchy-vpn-read'
+  assert_contains "$inspect" '/omarchy-vpn-inspect", 7)'
+  assert_contains "$inspect" 'inspectDeadline.restart()'
+  assert_contains "$timer" 'interval: 9000'
+  assert_contains "$timer" 'root.inspectGeneration++'
+  assert_contains "$timer" 'root.addSha = ""'
+  assert_contains "$timer" 'inspectProc.running = false'
+  assert_contains "$reset" 'inspectDeadline.stop()'
+  grep -Fq 'set -o pipefail; {' "$PLUGIN_DIR/Panel.qml" || fail "preview pipeline loses failed-read status"
 }
 
 # The four error cases of the input file all end on exit 10; the four tests
@@ -3261,6 +3400,49 @@ test_forget_removes_entry_only_by_default() {
   [ -f "$SANDBOX/etc/openvpn/client/Office.conf" ] || fail "the file should have stayed"
 }
 
+test_forget_preserves_entry_and_file_for_noninactive_states() {
+  local state also rc
+  write_connections <<<'[{"id":"homenet","unit":"wg-quick@homenet"}]'
+  printf 'secret\n' >"$SANDBOX/etc/wireguard/homenet.conf"
+  for state in active activating deactivating reloading failed unknown; do
+    printf '%s\n' "$state" >"$SANDBOX/state/wg-quick@homenet"
+    for also in "" --also-file; do
+      rc=0
+      "$BIN/omarchy-vpn-forget" homenet wg-quick@homenet ${also:+"$also"} >/dev/null 2>&1 || rc=$?
+      assert_eq "$rc" 16
+      assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
+      assert_eq "$(cat "$SANDBOX/etc/wireguard/homenet.conf")" secret
+      [ ! -e "$SANDBOX/pkexec.log" ] || fail "unsafe state prompted for authentication"
+    done
+  done
+}
+
+test_forget_keeps_entry_when_authentication_cancelled() {
+  write_connections <<<'[]'
+  "$BIN/omarchy-vpn-add" "$(ovpn_file)" Office || fail "add failed"
+  printf '\n' >"$SANDBOX/pkexec-cancels"
+  local rc=0
+  "$BIN/omarchy-vpn-forget" Office openvpn-client@Office --also-file >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 16
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
+  [ -f "$SANDBOX/etc/openvpn/client/Office.conf" ] || fail "file removed after cancellation"
+}
+
+test_forget_keeps_entry_when_unit_starts_during_authentication() {
+  write_connections <<<'[]'
+  "$BIN/omarchy-vpn-add" "$(ovpn_file)" Office || fail "add failed"
+  cat >"$SANDBOX/stub/pkexec" <<STUB
+#!/bin/bash
+echo active >"$SANDBOX/state/openvpn-client@Office"
+exec "\$@"
+STUB
+  local rc=0
+  "$BIN/omarchy-vpn-forget" Office openvpn-client@Office --also-file >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 16
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
+  [ -f "$SANDBOX/etc/openvpn/client/Office.conf" ] || fail "active configuration removed"
+}
+
 test_forget_removes_file_when_asked() {
   write_connections <<<'[]'
   "$BIN/omarchy-vpn-add" "$(ovpn_file)" "Office" || fail "add failed"
@@ -3587,8 +3769,10 @@ test_add_rejects_oversized_file() {
   # pulls the whole file into the variable and the length check then reports
   # it just the same. A mutation probe showed exactly that. What the review
   # asked for is a bound on the read itself, so the bytes are never held.
-  grep -q 'head -c \$((MAX_BYTES + 1)) -- "$path"' "$BIN/omarchy-vpn-add" || \
-    fail "the read in omarchy-vpn-add is not bounded -- only its result is checked"
+  grep -Fq 'head -c 1048577 <&8' "$BIN/omarchy-vpn-read" || \
+    fail "the shared descriptor read is not bounded"
+  grep -Fq 'omarchy-vpn-read" "$path"' "$BIN/omarchy-vpn-add" || \
+    fail "add does not use the bounded shared reader"
 }
 
 test_wireguard_requires_real_structure() {

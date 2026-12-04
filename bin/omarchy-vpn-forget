@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Removes a connection: first from the list, then -- only with --also-file --
-# the configuration file in /etc.
-#
-# The reverse order of creating, and for the same reason: if deleting the
-# file fails, the connection has already vanished from the bar and the file
-# is still lying there. That is the less harmful of the two half-states.
+# Removes an inactive connection. With --also-file, remove its configuration
+# first: authentication cancellation or a root-side state refusal must leave
+# the widget entry available so the user can still stop the connection.
 #
 # Without --also-file no pkexec runs: taking an entry out of the list has
 # no consequences and should not cost a password.
@@ -34,8 +31,17 @@ if [ -n "$also" ] && [ "$also" != "--also-file" ]; then
   exit 1
 fi
 
-"$SELF_DIR/omarchy-vpn-config" remove "$id" || exit 15
-[ "$also" = "--also-file" ] || exit 0
+# Do not fold unknown/transitional states into "inactive" as the display does.
+state="$(timeout -k 2 "$SYSTEMCTL_TIMEOUT" "$SYSTEMCTL" is-active -- "$unit" 2>/dev/null)"
+rc=$?
+if [ "$rc" -ne 3 ] || [ "$state" != inactive ]; then
+  echo "$ME: connection is not confirmed inactive; stop it before forgetting it" >&2
+  exit 16
+fi
+[ "$also" = "--also-file" ] || {
+  "$SELF_DIR/omarchy-vpn-config" remove "$id" || exit 15
+  exit 0
+}
 
 case "$unit" in
   wg-quick@*)       kind="wireguard"; name="${unit#wg-quick@}" ;;
@@ -46,6 +52,7 @@ esac
 out="$(pkexec "$IMPORT_BIN" remove "$kind" "$name" 2>&1)"
 rc=$?
 if [ "$rc" -ne 0 ]; then
-  printf '%s: entry removed, the file stayed behind: %s\n' "$ME" "$(printf '%s' "$out" | tail -n1)" >&2
+  printf '%s: entry kept, configuration removal failed: %s\n' "$ME" "$(printf '%s' "$out" | tail -n1)" >&2
   exit 16
 fi
+"$SELF_DIR/omarchy-vpn-config" remove "$id" || exit 15

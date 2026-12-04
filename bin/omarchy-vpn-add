@@ -98,19 +98,16 @@ if [ ! -r "$path" ]; then
   exit 10
 fi
 
-# Read as the USER, not as root -- see the header comment. '--' and 'cat'
-# instead of a redirection, so that a path with a leading '-' is not read as
-# an option.
+# Read as the USER, not as root -- see the header comment.
 # The bound belongs at the FIRST boundary, not at the second. inspect and
 # the privileged importer each carry their own -- but they only ever see
 # what this program has already read whole into a variable, so an unbounded
 # read here made theirs arrive too late (second review round).
 # MAX+1 bytes: if the extra one turned up, there was more than we accept.
 MAX_BYTES=1048576
-# Still exactly one read of the file -- 'head' only bounds what reaches the
-# variable, and closes the pipe once it has enough (test_add_reads_the_file_only_once
-# proves the single read by poisoning a second one).
-if ! content="$(head -c $((MAX_BYTES + 1)) -- "$path" 2>/dev/null)"; then
+# The reader's deadline includes opening the path, and its regular-file check
+# applies to the opened descriptor rather than the pathname checked above.
+if ! content="$(/bin/bash "$SELF_DIR/omarchy-vpn-read" "$path" 2>/dev/null)"; then
   echo "$ME: file could not be read completely: $path" >&2
   exit 10
 fi

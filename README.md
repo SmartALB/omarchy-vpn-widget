@@ -132,17 +132,28 @@ Names/labels/groups are user metadata, not credentials. Removing a list entry
 does not delete the VPN configuration unless file deletion is explicitly
 selected and authorized. Configurations installed manually, including their
 referenced keys/files and unit overrides, remain the administrator's responsibility.
+Stop a connection before forgetting it: only a confirmed `inactive` unit may
+be removed. File deletion checks this again after authentication under the
+same root-side lock as switching. A failed check or cancelled authentication
+keeps the list entry and configuration. This lock coordinates plugin helpers,
+not independent administrator `systemctl` commands or other service managers.
 
 ## Limits and errors
 
 - The complete root-side switch has a 90-second execution budget **after**
   authorization. The panel additionally has a 120-second overall request limit,
   including the authentication dialog, and caps collected output.
-- Concurrent switch operations are refused using a root-side lock.
+- Concurrent switch/configuration-removal operations are refused using a
+  shared root-side lock.
+- Preview and import open the selected file once, validate the open descriptor
+  as a regular file, and bound the read to 1 MiB plus one size-check byte.
+  Opening and reading have a five-second deadline (one-second forced-kill
+  grace). The complete preview has a seven-second deadline and a UI watchdog.
 - Connection-list updates are serialized, so concurrent CLI and panel changes
   cannot silently replace each other.
 - Import publication uses atomic no-replace semantics. A configuration that
-  appears under the selected name during import is never overwritten.
+  appears under the selected name during import is never overwritten; a new
+  directory or symlink-to-directory cannot redirect publication inside it.
 - A timeout does not cancel a systemd job already submitted; check unit state.
 - Unknown/unreadable service status prevents group switching rather than being
   treated as disconnected. The regular status display retains its simple

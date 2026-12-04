@@ -43,11 +43,11 @@ set -uo pipefail
 # a name with a single composed character (U+00FC, lowercase u with
 # diaeresis, for instance) matches [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] under a
 # UTF-8 locale, but not under C. Pinned to C, regardless of what the caller
-# brings along in the environment -- unlike the switching program
-# (omarchy-vpn-privileged), this one runs no systemctl, so nobody inherits
-# that program's message language.
+# brings along in the environment.
 export PATH=/usr/bin:/bin LC_ALL=C
 LINK=/usr/bin/ln
+SYSTEMCTL=/usr/bin/systemctl
+LOCK=/run/omarchy-vpn-switch.lock
 
 # A deterministic file mode for everything this program creates --
 # independent of the inherited umask. mktemp is NOT umask-independent: under
@@ -92,6 +92,21 @@ fi
 target="$dir/$name.conf"
 
 if [ "$action" = "remove" ]; then
+  # Share the switch helper's root-owned lock: checking before authentication
+  # or outside this lock would race a concurrent start. Never stop implicitly.
+  [ ! -L "$LOCK" ] || die 74 "lock path is a symlink"
+  exec 9>"$LOCK" || die 74 "cannot open operation lock"
+  /usr/bin/flock -n 9 || die 74 "another VPN operation is in progress"
+  case "$kind" in
+    openvpn) unit="openvpn-client@$name.service" ;;
+    wireguard) unit="wg-quick@$name.service" ;;
+  esac
+  state="$(/usr/bin/timeout -k 2 10 "$SYSTEMCTL" is-active -- "$unit" 2>/dev/null)"
+  rc=$?
+  # systemctl is-active reports inactive with exit 3. Unknown, failed,
+  # transitional states and query errors must not authorize deletion.
+  [ "$rc" -eq 3 ] && [ "$state" = inactive ] ||
+    die 74 "connection is not confirmed inactive; stop it before removing its configuration"
   # Forgiving: a file that is already gone is not an error.
   if [ -e "$target" ]; then
     rm -f -- "$target" || die 74 "could not remove $target"
@@ -687,7 +702,7 @@ trap 'rm -f "$tmp"' EXIT
 # and write the target after all (Review I8).
 trap 'rm -f "$tmp"; exit 74' INT TERM
 printf '%s\n' "$content" >"$tmp" || { rm -f "$tmp"; die 74 "could not write"; }
-if ! "$LINK" "$tmp" "$target"; then
+if ! "$LINK" -T -- "$tmp" "$target"; then
   rm -f "$tmp"
   die 72 "target appeared during import and was not overwritten: $target"
 fi

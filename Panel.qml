@@ -39,6 +39,7 @@ Panel {
   // wall-clock bound in runner() would end these eventually, but "eventually"
   // is up to two minutes of a systemctl call nobody is waiting for any more.
   Component.onDestruction: {
+    inspectDeadline.stop()
     startDirProc.running = false
     listProc.running = false
     toggleProc.running = false
@@ -46,13 +47,13 @@ Panel {
     manageProc.running = false
   }
 
-  function runner(cmd) {
-    return [root.binTimeout, "-k", "5", String(root.runSeconds), root.binBash, "-c", cmd]
+  function runner(cmd, seconds) {
+    return [root.binTimeout, "-k", seconds === undefined ? "5" : "1", String(seconds === undefined ? root.runSeconds : seconds), root.binBash, "-c", cmd]
   }
   // For a command whose STDOUT is collected: the limit belongs on the
   // producing side, so the bytes are never held in the first place.
-  function runnerOut(cmd) {
-    return root.runner("{ " + cmd + " ; } | head -c " + root.maxOutBytes)
+  function runnerOut(cmd, seconds) {
+    return root.runner("set -o pipefail; { " + cmd + " ; } | head -c " + root.maxOutBytes, seconds)
   }
   // ... and for one whose STDERR is collected. Process substitution keeps
   // the exit status of the command itself, which a pipe would replace.
@@ -122,6 +123,8 @@ Panel {
   // section is closed.
   function resetAddSection() {
     root.inspectGeneration++
+    inspectDeadline.stop()
+    inspectProc.running = false
     root.addKind = ""; root.addLabel = ""; root.addGroup = ""
     root.addPath = ""; root.addRemote = ""; root.addSha = ""; root.addError = ""
     // The file list collapses with it. root.browseDir deliberately stays
@@ -285,9 +288,12 @@ Panel {
     root.inspectRequestGeneration = root.inspectGeneration
     root.inspectRequestPath = path
     inspectProc.command = root.runnerOut(
-      "cat -- " + root.shellEscape(path) + " 2>/dev/null | "
-      + root.scriptDir + "/omarchy-vpn-inspect")
+      "/bin/bash "
+      + root.shellEscape(root.scriptDir + "/omarchy-vpn-read")
+      + " " + root.shellEscape(path) + " 2>/dev/null | "
+      + root.scriptDir + "/omarchy-vpn-inspect", 7)
     inspectProc.running = true
+    inspectDeadline.restart()
   }
 
   function createConnection() {
@@ -459,6 +465,19 @@ Panel {
   // command is assigned in inspectFile(), not bound: a binding on
   // root.addPath would already re-run when the path is set, and the process
   // would then have two triggers instead of one.
+  Timer {
+    id: inspectDeadline
+    interval: 9000
+    onTriggered: {
+      root.inspectGeneration++
+      root.addKind = ""
+      root.addSha = ""
+      root.addError = "File preview timed out; choose a readable regular file"
+      inspectProc.running = false
+      // Keep addBusy until onExited confirms the process has ended.
+    }
+  }
+
   Process {
     id: inspectProc
     // addBusy is taken back in onExited, NOT here: if Process.running is
@@ -498,12 +517,19 @@ Panel {
       }
     }
     onExited: function(exitCode, exitStatus) {
+      inspectDeadline.stop()
+      if (exitCode !== 0 && root.inspectRequestGeneration === root.inspectGeneration) {
+        root.inspectGeneration++
+        root.addKind = ""
+        root.addSha = ""
+        root.addError = "File could not be read completely or preview timed out"
+      }
       root.addBusy = false
     }
   }
 
-  // One process for both directions: the ordering (file before entry,
-  // entry before file) lives in the scripts, not here -- that is where it
+  // One process for both directions: file/list ordering lives in the
+  // scripts, not here -- that is where it
   // is tested.
   Process {
     id: manageProc
