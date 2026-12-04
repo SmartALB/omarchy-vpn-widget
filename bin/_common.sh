@@ -26,6 +26,24 @@ IMPORT_BIN="${OMARCHY_VPN_IMPORT:-/usr/local/bin/omarchy-vpn-import}"
 # (review I5).
 SYSTEMCTL_TIMEOUT="${OMARCHY_VPN_TIMEOUT:-90}"
 
+# Serialize the complete user-side switch/forget transaction, not just the
+# JSON write or the privileged systemctl call. In particular, toggle must
+# acquire this BEFORE reading the list: after a list-only forget wins, it
+# must not start a unit from an entry cached before that removal.
+# Separate from the JSON writer's fd 9 lock to avoid nested-lock deadlocks.
+# This is coordination between this user's plugin entry points, not a root
+# trust boundary. Privileged file deletion still uses the root switch lock.
+lock_connection_operation() {
+  local dir
+  dir="$(dirname "$CONNECTIONS_FILE")"
+  mkdir -p "$dir" || return 1
+  exec 8>"${CONNECTIONS_FILE}.operations.lock" || return 1
+  flock -n 8 || {
+    echo "${0##*/}: another VPN switch or forget operation is in progress" >&2
+    return 1
+  }
+}
+
 need_jq() {
   command -v jq >/dev/null 2>&1 && return 0
   echo "${0##*/}: jq is not installed" >&2

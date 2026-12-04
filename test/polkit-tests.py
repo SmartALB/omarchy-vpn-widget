@@ -75,7 +75,7 @@ class PolkitTests(unittest.TestCase):
         self.tools = self.box / "tools"
         self.tools.mkdir()
         for tool in ("bash", "env", "dirname", "readlink", "basename", "jq", "chmod",
-                     "mkdir", "cat", "cmp", "id", "mktemp", "rm", "sha256sum", "tar", "mv", "head", "timeout"):
+                     "mkdir", "cat", "cmp", "id", "mktemp", "rm", "sha256sum", "tar", "mv", "head", "timeout", "flock"):
             path = shutil.which(tool, path="/usr/bin:/bin")
             self.assertIsNotNone(path, tool)
             (self.tools / tool).symlink_to(path)

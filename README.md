@@ -137,6 +137,13 @@ be removed. File deletion checks this again after authentication under the
 same root-side lock as switching. A failed check or cancelled authentication
 keeps the list entry and configuration. This lock coordinates plugin helpers,
 not independent administrator `systemctl` commands or other service managers.
+Both Forget modes and Toggle also share a user-side operation lock, held from
+before the list lookup through authentication/status checks and the final
+switch or list removal. List-only Forget therefore remains password-free
+without racing a concurrent Toggle from another panel or CLI invocation.
+Busy operations are refused rather than queued with a stale connection entry.
+The optional `.service` suffix is normalized exactly once; the confirmed unit
+must still match the current list entry before Forget proceeds.
 
 ## Limits and errors
 
@@ -145,6 +152,10 @@ not independent administrator `systemctl` commands or other service managers.
   including the authentication dialog, and caps collected output.
 - Concurrent switch/configuration-removal operations are refused using a
   shared root-side lock.
+- User-side switch/forget transactions use a separate shared operation lock
+  (`vpn-connections.json.operations.lock` beside the connection list). It
+  coordinates plugin calls using that list, not other users, direct
+  administrator/helper calls, or independently edited connection lists.
 - Preview and import open the selected file once, validate the open descriptor
   as a regular file, and bound the read to 1 MiB plus one size-check byte.
   Opening and reading have a five-second deadline (one-second forced-kill

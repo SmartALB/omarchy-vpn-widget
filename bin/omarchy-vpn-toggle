@@ -7,6 +7,8 @@ SELF_DIR="$(dirname "$(readlink -f "$0")")"
 ME="${0##*/}"
 need_jq
 [ "$#" -eq 1 ] && [ -n "$1" ] || { echo "Usage: $ME <connection-id>" >&2; exit 1; }
+# Hold through authentication and the complete privileged switch.
+lock_connection_operation || exit 4
 conns="$(read_connections)" || { echo "$ME: connection list not readable: $CONNECTIONS_FILE" >&2; exit 5; }
 entry="$(printf '%s' "$conns" | jq -c --arg id "$1" 'map(select(.id == $id)) | .[0] // empty')"
 [ -n "$entry" ] || { echo "$ME: unknown connection: $1" >&2; exit 2; }

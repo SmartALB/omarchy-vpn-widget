@@ -3400,6 +3400,132 @@ test_forget_removes_entry_only_by_default() {
   [ -f "$SANDBOX/etc/openvpn/client/Office.conf" ] || fail "the file should have stayed"
 }
 
+test_forget_service_suffix_targets_exact_confirmed_connection() {
+  local kind prefix dir name decoy
+  for kind in wireguard openvpn; do
+    case "$kind" in
+      wireguard) prefix=wg-quick; dir="$SANDBOX/etc/wireguard" ;;
+      openvpn) prefix=openvpn-client; dir="$SANDBOX/etc/openvpn/client" ;;
+    esac
+    for name in home home.service; do
+      if [ "$name" = home ]; then decoy=home.service; else decoy=home; fi
+      write_connections <<<"[{\"id\":\"confirmed\",\"unit\":\"$prefix@$name.service\"}]"
+      printf 'confirmed config\n' >"$dir/$name.conf"
+      printf 'unrelated config\n' >"$dir/$decoy.conf"
+      printf 'inactive\n' >"$SANDBOX/state/$prefix@$name"
+      printf 'active\n' >"$SANDBOX/state/$prefix@$decoy"
+      "$BIN/omarchy-vpn-forget" confirmed "$prefix@$name.service" --also-file ||
+        fail "forget with suffix failed: $prefix@$name.service"
+      [ ! -e "$dir/$name.conf" ] || fail "confirmed config was not removed"
+      assert_eq "$(cat "$dir/$decoy.conf")" "unrelated config"
+      assert_eq "$(cat "$SANDBOX/state/$prefix@$decoy")" active
+      assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 0
+      assert_contains "$(tail -n1 "$SANDBOX/pkexec.log")" "remove $kind $name"
+    done
+  done
+}
+
+test_forget_refuses_stale_confirmed_unit() {
+  local rc=0
+  write_connections <<<'[{"id":"home","unit":"wg-quick@different.service"}]'
+  "$BIN/omarchy-vpn-forget" home wg-quick@home.service --also-file >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 16
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
+  [ ! -e "$SANDBOX/pkexec.log" ] || fail "stale confirmation reached authentication"
+  [ ! -e "$SANDBOX/systemctl.log" ] || fail "queried stale unit instead of rejecting it"
+}
+
+test_forget_list_only_service_suffix_keeps_file() {
+  write_connections <<<'[{"id":"home","unit":"wg-quick@home.service"}]'
+  printf 'secret\n' >"$SANDBOX/etc/wireguard/home.conf"
+  "$BIN/omarchy-vpn-forget" home wg-quick@home.service || fail "list-only forget failed"
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 0
+  assert_eq "$(cat "$SANDBOX/etc/wireguard/home.conf")" secret
+  [ ! -e "$SANDBOX/pkexec.log" ] || fail "list-only forget requested authentication"
+}
+
+# Each stub has its own deadline so a regression cannot leave a background
+# test child behind forever. Markers pin the exact race window, not timing.
+wait_for_operation_marker() {
+  local marker="$1" deadline=$((SECONDS + 4))
+  while [ ! -e "$marker" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "operation barrier timed out: $marker"
+    sleep 0.01
+  done
+}
+
+test_forget_list_only_serializes_check_and_removal_against_toggle() {
+  local child rc=0
+  write_connections <<<'[{"id":"home","unit":"wg-quick@home"}]'
+  mv "$SANDBOX/stub/systemctl" "$SANDBOX/stub/systemctl.saved"
+  cat >"$SANDBOX/stub/systemctl" <<STUB
+#!/bin/bash
+out="\$("$SANDBOX/stub/systemctl.saved" "\$@")"; rc=\$?
+printf '%s\n' "\$out"
+if [ "\${1:-}" = is-active ]; then
+  printf 'ready\n' >"$SANDBOX/forget-ready"
+  deadline=\$((SECONDS + 5))
+  while [ ! -e "$SANDBOX/forget-release" ]; do
+    [ "\$SECONDS" -lt "\$deadline" ] || exit 99
+    sleep 0.01
+  done
+fi
+exit "\$rc"
+STUB
+  "$TEST_CHMOD" +x "$SANDBOX/stub/systemctl"
+  "$BIN/omarchy-vpn-forget" home wg-quick@home >"$SANDBOX/forget.out" 2>&1 & child=$!
+  wait_for_operation_marker "$SANDBOX/forget-ready"
+  # Forget has already observed inactive but has not removed the row.
+  "$BIN/omarchy-vpn-toggle" home >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 4
+  [ ! -e "$SANDBOX/pkexec.log" ] || fail "toggle crossed forget's transaction lock"
+  printf 'release\n' >"$SANDBOX/forget-release"
+  wait "$child" || fail "forget failed: $(cat "$SANDBOX/forget.out")"
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 0
+  # A later toggle must reread the list and refuse the now-missing entry.
+  rc=0; "$BIN/omarchy-vpn-toggle" home >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 2
+  [ ! -e "$SANDBOX/pkexec.log" ] || fail "toggle used a cached removed entry"
+}
+
+test_forget_list_only_refuses_during_toggle_authentication() {
+  local child rc=0
+  write_connections <<<'[{"id":"home","unit":"wg-quick@home"}]'
+  mv "$SANDBOX/stub/pkexec" "$SANDBOX/stub/pkexec.saved"
+  cat >"$SANDBOX/stub/pkexec" <<STUB
+#!/bin/bash
+printf 'ready\n' >"$SANDBOX/toggle-ready"
+deadline=\$((SECONDS + 5))
+while [ ! -e "$SANDBOX/toggle-release" ]; do
+  [ "\$SECONDS" -lt "\$deadline" ] || exit 99
+  sleep 0.01
+done
+exec "$SANDBOX/stub/pkexec.saved" "\$@"
+STUB
+  "$TEST_CHMOD" +x "$SANDBOX/stub/pkexec"
+  "$BIN/omarchy-vpn-toggle" home >"$SANDBOX/toggle.out" 2>&1 & child=$!
+  wait_for_operation_marker "$SANDBOX/toggle-ready"
+  # Unit is still inactive: the lock, not the status check, must refuse.
+  "$BIN/omarchy-vpn-forget" home wg-quick@home >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 16
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
+  [ ! -e "$SANDBOX/systemctl.log" ] || fail "forget checked status outside the operation lock"
+  printf 'release\n' >"$SANDBOX/toggle-release"
+  wait "$child" || fail "toggle failed: $(cat "$SANDBOX/toggle.out")"
+  assert_eq "$(cat "$SANDBOX/state/wg-quick@home")" active
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 1
+}
+
+test_operation_lock_is_released_after_cancelled_toggle() {
+  write_connections <<<'[{"id":"home","unit":"wg-quick@home"}]'
+  printf 'cancel\n' >"$SANDBOX/pkexec-cancels"
+  local rc=0
+  "$BIN/omarchy-vpn-toggle" home >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 4
+  "$BIN/omarchy-vpn-forget" home wg-quick@home || fail "cancelled toggle leaked the operation lock"
+  assert_eq "$(jq length "$OMARCHY_VPN_CONNECTIONS")" 0
+}
+
 test_forget_preserves_entry_and_file_for_noninactive_states() {
   local state also rc
   write_connections <<<'[{"id":"homenet","unit":"wg-quick@homenet"}]'
