@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Qt.labs.folderlistmodel
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Bar button plus popup for the VPN connections.
@@ -190,8 +191,8 @@ Panel {
   // the bar injects its properties only after the first render, so "bar"
   // can be null for a moment (which is why the bar button below has long
   // been guarded). Falls back to the global singletons from qs.Commons --
-  // the same values Color/Style themselves would fall back to.
-  readonly property color fg: root.bar ? root.bar.foreground : Color.foreground
+  // the same values Commons.Color/Style themselves would fall back to.
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string fontFam: root.bar ? root.bar.fontFamily : Style.fontFamily
 
   function shellEscape(s) {
@@ -579,10 +580,10 @@ Panel {
     bar: root.bar
     text: root.activeList.length > 0 ? root.glyphLocked : root.glyphOpen
     // Bar.qml has no "accent" -- every first-party panel (tailscale,
-    // network, audio, bluetooth, ...) falls back to the global Color.accent
+    // network, audio, bluetooth, ...) falls back to the global Commons.Color.accent
     // for this, never to bar.accent. A deviation from the task brief, see
     // the report.
-    foreground: root.activeList.length > 0 ? Color.accent : root.fg
+    foreground: root.activeList.length > 0 ? Commons.Color.accent : root.fg
     opacity: root.activeList.length > 0 ? 1.0 : 0.55
     tooltipText: root.tooltipText()
     onPressed: function(b) { root.toggle() }
@@ -947,7 +948,7 @@ Panel {
       // NO color is fixed here. Button derives fill and border internally
       // from Style.hoverFillFor/pressedFillFor/normalFillFor and
       // Border.controlSpec; we hand in only root.fg (from bar.foreground
-      // or Color.foreground) and root.fontFam.
+      // or Commons.Color.foreground) and root.fontFam.
       //
       // The name "Button" resolves to qs.Ui.Button, not to
       // QtQuick.Controls.Button: on a name collision the import read LAST
@@ -984,7 +985,7 @@ Panel {
       // network/Panel.qml:1891ff (statusMsgWrapper), which works with the
       // same two lines:
       //     color:      Style.normalFillFor(<foreground>)
-      //     borderSpec: Border.controlSpec("normal", <foreground>, Color.accent)
+      //     borderSpec: Border.controlSpec("normal", <foreground>, Commons.Color.accent)
       // Both values are derived from root.fg -- NO fixed color stands
       // here, the field follows a theme change like every first-party
       // panel.
@@ -1008,7 +1009,7 @@ Panel {
                         + addFrame.contentTopInset + addFrame.contentBottomInset
         radius: Style.cornerRadius
         color: Style.normalFillFor(root.fg)
-        borderSpec: Border.controlSpec("normal", root.fg, Color.accent)
+        borderSpec: Border.controlSpec("normal", root.fg, Commons.Color.accent)
         padding: Style.spacing.sm
 
       Column {
@@ -1332,7 +1333,7 @@ Panel {
         // carries `active` here: with it Button fills its surface with
         // Style.selectedFillFor(...) and stands out from the
         // border-without-fill of the other buttons. That too is a derived
-        // color -- Button takes it from foreground and Color.accent, no
+        // color -- Button takes it from foreground and Commons.Color.accent, no
         // color value stands here.
         //
         // Visibility and lock are unchanged: visible only once the check
